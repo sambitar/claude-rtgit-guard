@@ -23,4 +23,4 @@ python3 -m unittest discover -s tests -v
 
 1. Keep changes focused and minimal.
 2. Add or update unit/integration tests in `tests/test_rtgit_guard.py`.
-3. Confirm CI passes across Ubuntu and macOS.
+3. Confirm the local test suite passes.
