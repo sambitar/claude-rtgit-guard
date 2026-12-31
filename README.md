@@ -1,65 +1,98 @@
+<div align="center">
+
 # claude-rtgit-guard
 
 **Zero-dependency LSN Time Machine & multi-session collision guard for Claude Code (CLI & VS Code).**
 
-When you run multiple Claude Code tabs, CLI sessions, or subagents in the same repository, they **will** silently overwrite each other's files. Prompts alone cannot stop it — Claude doesn't reliably remember to check locks or coordinate.
+[![CI](https://github.com/sambitar/claude-rtgit-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/sambitar/claude-rtgit-guard/actions/workflows/ci.yml)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
+[![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](#requirements)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+[![Platform: macOS | Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)](#requirements)
 
-`claude-rtgit-guard` enforces safety **structurally inside the harness** via Claude Code's `PreToolUse` / `PostToolUse` hooks — no background daemon, no database server, no third-party dependencies.
+Stop concurrent Claude Code tabs, CLI runs, and subagents from silently overwriting each other's files.
 
----
-
-## What It Does
-
-- **Atomic LSN Journal (`.rtgit/lsn_log.jsonl`)** — protected with `fcntl.flock` so concurrent sessions never corrupt history.
-- **Content-Addressed Snapshots (`.rtgit/blobs/<sha256>`)** — exact BEFORE & AFTER bytes saved for every `Edit`, `Write`, `MultiEdit`, and `NotebookEdit`.
-- **Blind-Overwrite Blocking (`exit 2`)** — if Session A modified `file.ts` after Session B last read it, Session B's write is **blocked** with an explicit conflict message injected straight into Claude Code.
-- **`Read`-to-Unlock** — reading a file refreshes that session's `seen.json` LSN so intentional merges proceed cleanly.
-- **Shared-File Full-`Write` Guard** — even *after* reading a shared file, full-file `Write` is blocked (`exit 2`), steering the agent to surgical `Edit` instead.
-- **Instant Time Machine CLI (`rtgit_cli.py`)** — `log`, `audit`, `diff <lsn>`, and `rollback <lsn>` (restores exact prior bytes or removes newly created files).
+</div>
 
 ---
 
-## Architecture
+## Why
 
-```text
-Claude Code (Tab 1 / Tab 2 / CLI / Subagents)
-       │
-       ├── PreToolUse (Edit | Write | MultiEdit | NotebookEdit)
-       │       ├── fcntl.flock(.rtgit/.lock)
-       │       ├── Blind overwrite by another session? ──► exit 2 (BLOCKED)
-       │       ├── Full-file Write on shared file?     ──► exit 2 (Use Edit)
-       │       └── Save BEFORE blob -> .rtgit/blobs/<sha256>
-       │
-       └── PostToolUse (Read | Edit | Write | MultiEdit | NotebookEdit)
-               ├── Read  ──► update .rtgit/seen.json[session][file] = latest_lsn
-               └── Edit  ──► save AFTER blob + append monotonic LSN to lsn_log.jsonl
+When you run multiple Claude Code sessions in the same repository, they **will** clobber each other's edits. Telling agents *"coordinate before editing"* in a prompt does not work reliably — models forget under context pressure.
+
+`claude-rtgit-guard` enforces coordination **structurally inside the harness** using Claude Code's `PreToolUse` and `PostToolUse` hooks:
+
+| Problem | Prompt-only | `claude-rtgit-guard` |
+| --- | --- | --- |
+| Session B blindly overwrites Session A's edit | Silent data loss | **Blocked (`exit 2`)** until Session B runs `Read` |
+| Agent replaces an entire shared file with `Write` | Drops other session's lines | **Blocked (`exit 2`)** — steered to surgical `Edit` |
+| "Who changed `auth.ts` 10 minutes ago?" | Guesswork / `git diff` | Monotonic **LSN journal** with session ID & SHA-256 |
+| Recovering from a bad agent edit | Manual undo / lost untracked file | **`rtgit_cli.py rollback <lsn>`** exact byte restore |
+| Setup cost | None | **1 command**, zero pip packages, no daemon |
+
+---
+
+## How It Works
+
+```mermaid
+flowchart TD
+    A["Claude Code Session<br/>(Tab 1 / Tab 2 / CLI / Subagent)"] --> P["PreToolUse Hook<br/>Edit | Write | MultiEdit | NotebookEdit"]
+    A --> Q["PostToolUse Hook<br/>Read | Edit | Write | MultiEdit | NotebookEdit"]
+
+    P --> L["fcntl.flock(.rtgit/.lock)"]
+    L --> C{"Another session wrote<br/>a newer LSN?"}
+    C -- Yes --> B1["exit 2 — RTGIT CONFLICT BLOCKED<br/>Tell Claude to Read first"]
+    C -- No --> W{"Full-file Write on<br/>a shared file?"}
+    W -- Yes --> B2["exit 2 — RTGIT SHARED-FILE GUARD<br/>Steer Claude to Edit"]
+    W -- No --> S1["Save BEFORE blob<br/>.rtgit/blobs/&lt;sha256&gt;"]
+
+    Q --> R{"Tool == Read?"}
+    R -- Yes --> U["Update .rtgit/seen.json<br/>unlock latest LSN for session"]
+    R -- No --> S2["Save AFTER blob &amp; append<br/>monotonic LSN to lsn_log.jsonl"]
 ```
+
+---
+
+## Features
+
+- **Atomic LSN Journal (`.rtgit/lsn_log.jsonl`)** — serialized with POSIX `fcntl.flock` so concurrent sessions never corrupt history.
+- **Content-Addressed Snapshots (`.rtgit/blobs/<sha256>`)** — exact `BEFORE` and `AFTER` bytes saved for every `Edit`, `Write`, `MultiEdit`, and `NotebookEdit`.
+- **Blind-Overwrite Blocking (`exit 2`)** — blocks edits when another session modified the target file after this session last read it, returning a clear conflict message straight to Claude Code.
+- **`Read`-to-Unlock** — reading a file records its latest LSN in `.rtgit/seen.json`, allowing intentional merges to proceed.
+- **Shared-File Full-`Write` Guard** — blocks full-file `Write` on shared files even after reading, guiding the agent to surgical `Edit`.
+- **Time Machine CLI (`rtgit_cli.py`)** — inspect history (`log`), spot contention & big deletions (`audit`), view unified diffs (`diff <lsn>`), and restore exact prior bytes (`rollback <lsn>`).
+- **Zero Dependencies** — pure Python 3.9+ standard library. No daemon, no database server, no network calls.
 
 ---
 
 ## Requirements
 
-- **Python 3.9+** (standard library only — **zero pip dependencies**)
-- **macOS / Linux** (uses POSIX `fcntl.flock`)
+- **Python 3.9+** (standard library only)
+- **macOS / Linux** (POSIX `fcntl.flock`)
 - **Claude Code** (CLI or VS Code extension)
 
 ---
 
-## Quick Start (30 Seconds)
+## Quick Start
 
-### Install for one project (recommended)
+### Install for a single repository (recommended)
+
 ```sh
+git clone https://github.com/sambitar/claude-rtgit-guard.git
+cd claude-rtgit-guard
 python3 install.py --project /path/to/your/repo
 ```
 
-### Or install globally (all Claude Code CLI + VS Code sessions)
+### Or install globally (all Claude Code CLI & VS Code sessions)
+
 ```sh
 python3 install.py --global
 ```
 
-`install.py` **safely merges** into `settings.json` and creates a timestamped `.bak-*` backup — it never wipes your existing env vars, permissions, or other hooks.
+> `install.py` **safely merges** into `settings.json` and creates a timestamped `.bak-*` backup. Existing environment variables, permissions, and other hooks are preserved.
 
 ### Uninstall cleanly
+
 ```sh
 python3 install.py --project /path/to/your/repo --uninstall
 # or
@@ -71,7 +104,7 @@ python3 install.py --global --uninstall
 ## CLI Reference
 
 ```sh
-# List every recorded LSN edit (timestamp, session ID, tool, file, sha256)
+# List every recorded LSN edit (timestamp, session, tool, file, sha256)
 python3 rtgit_cli.py --cwd /path/to/repo log
 
 # Multi-session scorecard, hot shared files, and large shrinks (>= 500 B)
@@ -80,31 +113,68 @@ python3 rtgit_cli.py --cwd /path/to/repo audit
 # Inspect exact unified diff for LSN #42
 python3 rtgit_cli.py --cwd /path/to/repo diff 42
 
-# Roll back LSN #42 to its exact BEFORE snapshot
+# Roll back LSN #42 to its exact BEFORE snapshot (or remove newly created files)
 python3 rtgit_cli.py --cwd /path/to/repo rollback 42
+```
+
+### What Claude sees on a conflict (`exit 2`)
+
+```text
+RTGIT CONFLICT BLOCKED (LSN #1): app.py was modified by another session
+since you last read it. Run Read on app.py first to inspect the latest
+version before editing.
 ```
 
 ---
 
 ## Real-World Stress Test
 
-Tested live against **6 concurrent VS Code Claude Code sessions** building a full TypeScript monorepo:
+Validated live against **6 concurrent VS Code Claude Code sessions** working in the same TypeScript monorepo:
 
-- **`216` LSN edits** captured across **`120` unique files**
-- **`0` corrupted log lines** under concurrent `fcntl.flock` writes
-- **`18` hot shared files** identified automatically by `rtgit_cli.py audit`
-- **`9` large negative byte deltas (`>= 500 B`)** surfaced instantly for review
+| Metric | Result |
+| --- | --- |
+| LSN edits captured | **216** |
+| Unique files tracked | **120** |
+| Corrupted log lines (`fcntl.flock`) | **0** |
+| Hot shared files surfaced by `audit` | **18** |
+| Large negative byte deltas (`>= 500 B`) flagged | **9** |
 
 ---
 
-## Run Tests
+## Local Storage Layout (`.rtgit/`)
+
+Add `.rtgit/` to your project's `.gitignore` (it contains local session state and snapshots):
+
+```text
+.rtgit/
+├── .lock             # POSIX flock mutex for concurrent hook calls
+├── lsn_log.jsonl     # Append-only monotonic edit journal
+├── seen.json         # Per-session last-read / last-written LSN map
+├── pending.json      # In-flight PreToolUse -> PostToolUse metadata
+└── blobs/
+    └── <sha256>      # Content-addressed BEFORE / AFTER file snapshots
+```
+
+---
+
+## Limitations & Scope
+
+- **Single-machine by design.** State lives locally in `.rtgit/`; cross-machine sync is intentionally out of scope so installation stays zero-dependency.
+- **POSIX only.** Uses `fcntl.flock` (macOS and Linux).
+- **Hook-based.** Protects tools routed through Claude Code's `PreToolUse` / `PostToolUse` hooks (`Read`, `Edit`, `Write`, `MultiEdit`, `NotebookEdit`), not arbitrary shell commands like `sed -i`.
+
+---
+
+## Development & Tests
 
 ```sh
 python3 -m unittest discover -s tests -v
 ```
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+
 ---
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE)
