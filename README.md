@@ -59,7 +59,9 @@ flowchart TD
 - **Blind-Overwrite Blocking (`exit 2`)** — blocks edits when another session modified the target file after this session last read it, returning a clear conflict message straight to Claude Code.
 - **`Read`-to-Unlock** — reading a file records its latest LSN in `.rtgit/seen.json`, allowing intentional merges to proceed.
 - **Shared-File Full-`Write` Guard** — blocks full-file `Write` on shared files even after reading, guiding the agent to surgical `Edit`.
-- **Time Machine CLI (`rtgit_cli.py`)** — inspect history (`log`), spot contention & big deletions (`audit`), view unified diffs (`diff <lsn>`), and restore exact prior bytes (`rollback <lsn>`).
+- **Time Machine CLI (`rtgit_cli.py`)** — inspect history (`log`), spot contention & big deletions (`audit`), view unified diffs (`diff <lsn>`), restore exact prior bytes (`rollback <lsn>`), and clean up old/unreferenced blobs (`prune`).
+- **Git Repo-Root Scoping** — walks up to `.git` (falling back to `cwd`), so sessions started in subfolders share one `.rtgit/` state and consistent repo-relative paths.
+- **Bash Edit Tracking** — snapshots dirty/untracked files around `Bash` calls via `git status`/`git show HEAD:<path>` (capped at 5 MiB per file) so shell edits (`sed -i`, heredocs, formatters, `git checkout`) are logged and guarded too.
 - **Zero Dependencies** — pure Python 3.9+ standard library. No daemon, no database server, no network calls.
 
 ---
@@ -114,6 +116,10 @@ python3 rtgit_cli.py --cwd /path/to/repo diff 42
 
 # Roll back LSN #42 to its exact BEFORE snapshot (or remove newly created files)
 python3 rtgit_cli.py --cwd /path/to/repo rollback 42
+
+# Prune orphan blobs (or limit retained history with --keep-days / --keep-last)
+python3 rtgit_cli.py --cwd /path/to/repo prune --dry-run
+python3 rtgit_cli.py --cwd /path/to/repo prune --keep-days 14 --keep-last 10
 ```
 
 ### What Claude sees on a conflict (`exit 2`)
@@ -160,7 +166,7 @@ Add `.rtgit/` to your project's `.gitignore` (it contains local session state an
 
 - **Single-machine by design.** State lives locally in `.rtgit/`; cross-machine sync is intentionally out of scope so installation stays zero-dependency.
 - **POSIX only.** Uses `fcntl.flock` (macOS and Linux).
-- **Hook-based.** Protects tools routed through Claude Code's `PreToolUse` / `PostToolUse` hooks (`Read`, `Edit`, `Write`, `MultiEdit`, `NotebookEdit`), not arbitrary shell commands like `sed -i`.
+- **Hook-based.** Protects tools routed through Claude Code's `PreToolUse` / `PostToolUse` hooks (`Read`, `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, and `Bash` inside git repos). `Bash` tracking detects working-tree changes when `HEAD` does not move (commits/branch switches are skipped) and caps automatic snapshots at 5 MiB per file.
 
 ---
 

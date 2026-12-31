@@ -99,6 +99,72 @@ class TestRtGitGuard(unittest.TestCase):
         self.assertEqual(removed["env"]["FOO"], "bar")
         self.assertNotIn("hooks", removed)
 
+    def test_repo_root_resolution_and_bash_tracking_and_prune(self):
+        subprocess.run(["git", "init", "-q", self.cwd], check=True)
+        subprocess.run(["git", "-C", self.cwd, "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", self.cwd, "config", "user.name", "Test"], check=True)
+        sub = os.path.join(self.cwd, "sub")
+        os.makedirs(sub)
+        fp = os.path.join(sub, "hello.txt")
+        with open(fp, "w", encoding="utf-8") as fh:
+            fh.write("line1\n")
+        subprocess.run(["git", "-C", self.cwd, "add", "."], check=True)
+        subprocess.run(["git", "-C", self.cwd, "commit", "-q", "-m", "init"], check=True)
+
+        # Edit from subfolder anchors .rtgit at repo root with repo-relative path
+        self.assertEqual(_hook("pre", sub, "Edit", "sess_AAA", "hello.txt").returncode, 0)
+        with open(fp, "w", encoding="utf-8") as fh:
+            fh.write("line1\nline2\n")
+        self.assertEqual(_hook("post", sub, "Edit", "sess_AAA", "hello.txt").returncode, 0)
+        self.assertTrue(os.path.isdir(os.path.join(self.cwd, ".rtgit")))
+        self.assertFalse(os.path.exists(os.path.join(sub, ".rtgit")))
+
+        log_sub = subprocess.run([sys.executable, CLI, "--cwd", sub, "log"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("sub/hello.txt", log_sub)
+
+        # No-op Bash call logs nothing
+        bash_payload = json.dumps({"tool_name": "Bash", "cwd": sub, "session_id": "sess_BBB"})
+        self.assertEqual(subprocess.run([sys.executable, HOOK, "pre"], input=bash_payload, text=True, capture_output=True).returncode, 0)
+        self.assertEqual(subprocess.run([sys.executable, HOOK, "post"], input=bash_payload, text=True, capture_output=True).returncode, 0)
+        with open(os.path.join(self.cwd, ".rtgit", "lsn_log.jsonl"), encoding="utf-8") as fh:
+            self.assertEqual(len([line for line in fh if line.strip()]), 1)
+
+        # Bash modifies dirty file and creates a new file
+        self.assertEqual(subprocess.run([sys.executable, HOOK, "pre"], input=bash_payload, text=True, capture_output=True).returncode, 0)
+        with open(fp, "w", encoding="utf-8") as fh:
+            fh.write("line1\nline2\nbash3\n")
+        with open(os.path.join(self.cwd, "created.txt"), "w", encoding="utf-8") as fh:
+            fh.write("created via bash\n")
+        self.assertEqual(subprocess.run([sys.executable, HOOK, "post"], input=bash_payload, text=True, capture_output=True).returncode, 0)
+
+        log_root = subprocess.run([sys.executable, CLI, "--cwd", self.cwd, "log"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("Bash", log_root)
+        self.assertIn("created.txt", log_root)
+
+        # Bash revert via git checkout is logged
+        self.assertEqual(subprocess.run([sys.executable, HOOK, "pre"], input=bash_payload, text=True, capture_output=True).returncode, 0)
+        subprocess.run(["git", "-C", self.cwd, "checkout", "--", "sub/hello.txt"], check=True)
+        self.assertEqual(subprocess.run([sys.executable, HOOK, "post"], input=bash_payload, text=True, capture_output=True).returncode, 0)
+
+        # Conflict guard blocks sess_AAA after sess_BBB edited via Bash
+        blk = _hook("pre", sub, "Edit", "sess_AAA", "hello.txt")
+        self.assertEqual(blk.returncode, 2)
+        self.assertIn("RTGIT CONFLICT BLOCKED", blk.stderr)
+
+        # Prune removes orphan blobs and supports --dry-run / --keep-last
+        orphan = os.path.join(self.cwd, ".rtgit", "blobs", "0" * 64)
+        with open(orphan, "wb") as fh:
+            fh.write(b"orphan")
+        dry = subprocess.run([sys.executable, CLI, "--cwd", self.cwd, "prune", "--dry-run"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("Would prune 1 blob(s)", dry)
+        self.assertTrue(os.path.isfile(orphan))
+        pruned = subprocess.run([sys.executable, CLI, "--cwd", self.cwd, "prune"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("Pruned 1 blob(s)", pruned)
+        self.assertFalse(os.path.isfile(orphan))
+
+        keep1 = subprocess.run([sys.executable, CLI, "--cwd", self.cwd, "prune", "--keep-last", "1", "--dry-run"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("Would prune", keep1)
+
 
 if __name__ == "__main__":
     unittest.main()
