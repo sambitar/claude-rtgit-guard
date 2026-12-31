@@ -72,11 +72,11 @@ def main() -> int:
         return 0
 
     pre_entry = {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [{"type": "command", "command": f"python3 {HOOK_SCRIPT} pre"}],
     }
     post_entry = {
-        "matcher": "Read|Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [{"type": "command", "command": f"python3 {HOOK_SCRIPT} post"}],
     }
     hooks.setdefault("PreToolUse", []).append(pre_entry)
